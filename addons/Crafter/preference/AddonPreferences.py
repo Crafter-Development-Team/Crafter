@@ -99,12 +99,12 @@ class CrafterAddonPreferences(AddonPreferences):
     doubleSidedBackfaceCull: BoolProperty(name="Double-Sided Backface Cull",
                                           description="On material load, look up doubleSided.json (written by the exporter) and enable backface culling for the materials that use double-sided geometry: EEVEE render + shadow culling, and set the CI node's Cycles backface-cull input to 1. Solid geometry of other materials keeps rendering both sides, so no light leaks",
                                           default=True,)# type: ignore
-    mergeSameDoubleSided: BoolProperty(name="Merge Same Double-Sided",
-                                       description="Let the exporter merge a double-sided pair into one face only when both faces share the same material and their UVs line up one-to-one (both sides show the same image in the same world direction). Mirror-UV pairs - the common case where both sides read left-to-right correctly in game - are always kept as two faces, so text or asymmetric art never flips on one side",
+    mergeSameDoubleSided: BoolProperty(name="Merge Lossless Double-Sided",
+                                       description="Merge a double-sided pair into one face only when both faces have one-to-one aligned UVs in 3D space (both sides show the exact same unflipped image as keeping two faces). Geometry like crops, vines and lily pads usually keeps both faces to support SSS and backface culling, so this is off by default",
                                        default=False,)# type: ignore
-    mergeMirrorDoubleSided: BoolProperty(name="Merge Mirrored Double-Sided",
-                                         description="Merge only the double-sided pairs whose two sides use the same texture but are mirror-UV (the common case where both sides read left-to-right correctly in game). Same-direction pairs are controlled by Merge Same Double-Sided. This halves those faces too, but one side then shows a mirrored image; merged materials are excluded from backface culling so the remaining single face still shows from both sides",
-                                         default=True,)# type: ignore
+    mergeMirrorDoubleSided: BoolProperty(name="Merge Flipped Double-Sided",
+                                         description="Merge double-sided pairs that share the same texture and UV region whose back side flips when merged into a single face (the common setup for vanilla flowers, grass and bushy leaves; lossless aligned pairs are controlled by Merge Lossless Double-Sided). Off by default to keep both faces for SSS and backface culling; turn it on to halve foliage face counts (merged materials skip backface culling so the single face stays visible from both sides)",
+                                         default=False,)# type: ignore
     plantOffset: BoolProperty(name="Plant Offset",
                               description="Apply the vanilla random offset (BlockBehaviour.OffsetType) to plants and flowers: grass, ferns and flowers shift up to 0.25 blocks horizontally, grass-type plants also sink up to 0.2 blocks. The shift comes from the block position exactly like in game, so every export of the same world matches. Turn it off to keep every plant centred in its block",
                               default=True)# type: ignore
@@ -444,19 +444,21 @@ def migrate_crafter_time_preference():
         return
 
 
-# 合并镜像双面现在默认开；老偏好里存着的 False 是一次性默认值，迁成开，之后用户仍可手动关。
-MERGE_MIRROR_PREFS_VERSION = 1
+# 两个双面合并开关现在默认都关（保留正反双面以支持 SSS 与背面剔除）；
+# v2 把此前 v1 自动迁成开启的旧偏好一次性重置回关闭，之后用户仍可手动勾上并持久化。
+MERGE_MIRROR_PREFS_VERSION = 2
 
 
 def migrate_merge_mirror_preference():
-    '''老偏好里"合并镜像双面"默认关的一次性打开'''
+    '''老偏好一次性重置为两个双面合并均默认关闭'''
     try:
         addon_prefs = bpy.context.preferences.addons[__addon_name__].preferences
         if addon_prefs is None:
             return
         if getattr(addon_prefs, "merge_mirror_prefs_version", 0) >= MERGE_MIRROR_PREFS_VERSION:
             return
-        addon_prefs.mergeMirrorDoubleSided = True
+        addon_prefs.mergeSameDoubleSided = False
+        addon_prefs.mergeMirrorDoubleSided = False
         addon_prefs.merge_mirror_prefs_version = MERGE_MIRROR_PREFS_VERSION
     except (KeyError, AttributeError):
         return

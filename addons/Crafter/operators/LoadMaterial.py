@@ -69,6 +69,7 @@ node_groups_use_fake_user = ["C-PBR_Parser", "C-lab_PBR_1.3", "C-old_PBR"]
 name_material_settings = "材质设置/Material Settings"
 
 MATERIAL_GROUP_PREFIXES = ("CO-", "CI-", "C-")
+OLD_MATERIAL_GROUP_PREFIX = "__Crafter_old_"
 
 
 def _is_material_group(node_group):
@@ -82,6 +83,23 @@ def iter_group_nodes(node_tree):
     for node in node_tree.nodes:
         if node.type == 'GROUP':
             yield node
+
+
+def _has_crafter_material_group(material):
+    """Return True if material already contains a Crafter CO-/CI-/C- group node.
+
+    Excludes the Material Settings carrier (and FULL_COPY .001 copies), and also
+    recognizes temporary __Crafter_old_* group names left when a library swap had
+    no same-named replacement for an old classification group.
+    """
+    if material is None or is_donot_name(material.name) or material.node_tree is None:
+        return False
+    for node in iter_group_nodes(material.node_tree):
+        group = node.node_tree
+        if _is_material_group(group) or (
+                group is not None and group.name.startswith(OLD_MATERIAL_GROUP_PREFIX)):
+            return True
+    return False
 
 
 def find_broken_group_materials():
@@ -404,7 +422,7 @@ def reload_material_setup(context, library_name, include_settings=False):
     old_groups = [g for g in bpy.data.node_groups if _is_material_group(g)]
     old_names = {g: g.name for g in old_groups}
     for index, node_group in enumerate(old_groups):
-        node_group.name = "__Crafter_old_%d_%s" % (index, old_names[node_group])
+        node_group.name = "%s%d_%s" % (OLD_MATERIAL_GROUP_PREFIX, index, old_names[node_group])
 
     # 设置物体/材质也必须先让出原名，否则 append 会生成 .001。
     # 它只用于材质面板，先移除不会影响已经导入的物体。
@@ -450,7 +468,7 @@ def reload_material_setup(context, library_name, include_settings=False):
     # 按原始名字建立 旧组→新组 映射。新库没提供的组保留旧组，避免制造空引用。
     new_by_name = {
         g.name: g for g in bpy.data.node_groups
-        if _is_material_group(g) and not g.name.startswith("__Crafter_old_")
+        if _is_material_group(g) and not g.name.startswith(OLD_MATERIAL_GROUP_PREFIX)
     }
     mapping = {}
     unresolved = []
@@ -552,9 +570,12 @@ def process_single_material(material, context, classification_list, imported_by_
         addon_prefs = context.preferences.addons[__addon_name__].preferences
     nodes = node_tree_material.nodes
     links = node_tree_material.links
-    # 面板路径（folder_search 非 None）：已有的法向/PBR 一律保留，开关只决定缺的那张要不要去找
+    # 面板路径（folder_search 非 None）：已有的法向/PBR 一律保留，开关只决定缺的那张要不要去找；
+    # 导入路径（folder_search 为 None）：必须在建新 CI 节点前判定材质是否已挂有 CO-/CI-/C- 组
+    # （如 FULL_COPY 场景生成的 .001 材质），命中时同样保留既有贴图节点，避免 images.remove 误删共享贴图。
     manual = folder_search is not None
-    keep_existing = True if manual else imported_by_crafter
+    already_crafted = imported_by_crafter or _has_crafter_material_group(material)
+    keep_existing = True if manual else already_crafted
 
     if bpy.app.version >= (4, 2, 0):
         material.volume_intersection_method = 'ACCURATE'
@@ -742,7 +763,7 @@ def process_single_material(material, context, classification_list, imported_by_
                 node_tex_normal = node_new_normal
             if node_tex_PBR is None:
                 node_tex_PBR = node_new_PBR
-    elif not imported_by_crafter:
+    elif not already_crafted:
         node_tex_normal, node_tex_PBR = load_normal_and_PBR(node_tex_base=node_tex_base, nodes=nodes, links=links)
     # 贴图确定后再建解析器：没有法向/PBR 贴图且偏好没开"始终添加"时跳过，改写成默认常量
     has_pbr_texture = node_tex_normal is not None or node_tex_PBR is not None
@@ -971,6 +992,17 @@ def load_material_for_object(context, obj):
         add_Crafter_time(obj=obj)
     bpy.ops.crafter.set_pbr_parser()
 
+def _needs_transform_apply(obj):
+    if tuple(obj.scale) != (1.0, 1.0, 1.0):
+        return True
+    mode = getattr(obj, "rotation_mode", "XYZ")
+    if mode == "QUATERNION":
+        return tuple(obj.rotation_quaternion) != (1.0, 0.0, 0.0, 0.0)
+    if mode == "AXIS_ANGLE":
+        return float(obj.rotation_axis_angle[0]) != 0.0
+    return tuple(obj.rotation_euler) != (0.0, 0.0, 0.0)
+
+
 class VIEW3D_OT_CrafterLoadMaterial(bpy.types.Operator):
     bl_label = "Load Material"
     bl_idname = "crafter.load_material"
@@ -1014,12 +1046,14 @@ class VIEW3D_OT_CrafterLoadMaterial(bpy.types.Operator):
         if not (-1 < addon_prefs.Materials_List_index and addon_prefs.Materials_List_index < len(addon_prefs.Materials_List)):
             warn_log("取消加载：未选择有效材质库", "加载材质", library_index=addon_prefs.Materials_List_index)
             return {"CANCELLED"}
+        include_selected = not self.from_import and not self.force_reload
         make_true_object_mode(context)
-        # finish_import already applies world transforms. Item/manual imports
-        # can still have rotation or scale, so retain the operator when needed.
-        if not self.from_import or any(
-                tuple(obj.rotation_euler) != (0.0, 0.0, 0.0) or tuple(obj.scale) != (1.0, 1.0, 1.0)
-                for obj in context.selected_objects if obj.type == "MESH"):
+        # 仅手动点击"加载"时才对具有非零旋转或非 1 缩放的选中网格执行变换应用；
+        # 自动导入自身已完成变换处理，强制重载材质库（Reload）也不应改动当前选中的无关物体。
+        if include_selected and any(
+                _needs_transform_apply(obj)
+                for obj in context.selected_objects
+                if obj.type == "MESH" and not is_donot_name(obj.name)):
             bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
         # 工程里已有一套同库的材质节点组就直接复用，只有换库/缺件/强制重加载才拆了重来。
         # 材质设置物体（面板载体）缺失时也要补：随 CI/CO 在同一次 load 里加载，否则导入后
@@ -1052,8 +1086,8 @@ class VIEW3D_OT_CrafterLoadMaterial(bpy.types.Operator):
 
         for_collection = []
         crafted_material_names = set()
-        # 多 scene 时 context.scene 只覆盖当前场景；旧版只处理当前场景，
-        # 其他 FULL_COPY 场景的材质会留着旧组引用，最终变成空 Group 节点。
+        # 多 scene 时 context.scene 只覆盖当前场景；FULL_COPY 复制出的场景里材质名会变成 .001，
+        # 不在 Crafter_mcmts 名单内，这里只补收已经挂有 CO-/CI-/C- 组的 Crafter 材质，避免误伤普通材质。
         for scene in bpy.data.scenes:
             for mcmt in getattr(scene, "Crafter_mcmts", []):
                 if mcmt is not None and not is_donot_name(mcmt.name) and mcmt.name not in for_collection:
@@ -1062,35 +1096,43 @@ class VIEW3D_OT_CrafterLoadMaterial(bpy.types.Operator):
                 if mcmt is not None and not is_donot_name(mcmt.name):
                     crafted_material_names.add(mcmt.name)
             for obj in scene.objects:
-                if obj.type != "MESH" or is_donot_name(obj.name):
+                if obj.type != "MESH" or obj.data is None or is_donot_name(obj.name):
                     continue
                 for mat in obj.data.materials:
-                    if mat is not None and not is_donot_name(mat.name) and mat.name not in for_collection:
-                        for_collection.append(mat.name)
-        # 添加选中物体的材质到遍历合集
-        for obj in context.selected_objects:
-            if obj.type == "MESH" and not is_donot_name(obj.name):
-                for mat in obj.data.materials:
-                    if mat is not None and not is_donot_name(mat.name) and mat.name not in for_collection:
-                        for_collection.append(mat.name)
+                    if _has_crafter_material_group(mat):
+                        crafted_material_names.add(mat.name)
+                        if mat.name not in for_collection:
+                            for_collection.append(mat.name)
+        # 仅手动点击"加载"时将选中物体的材质纳入遍历合集（自动导入与强制重载不触碰当前选中的无关物体）
+        if include_selected:
+            for obj in context.selected_objects:
+                if obj.type == "MESH" and obj.data is not None and not is_donot_name(obj.name):
+                    for mat in obj.data.materials:
+                        if mat is not None and not is_donot_name(mat.name) and mat.name not in for_collection:
+                            for_collection.append(mat.name)
         # 面板按钮路径按"查找PBR贴图"开关决定要不要去文件夹补缺；导入路径的判据保持不变
         folder_search = None if self.from_import else bool(addon_prefs.Search_PBR_On_Load)
-        info_log("材质处理计划", "加载材质", count=len(for_collection), library=library_name, folder_search=folder_search)
+        info_log("材质处理计划", "加载材质", count=len(for_collection), library=library_name,
+                 folder_search=folder_search, include_selected=include_selected)
         # 遍历材质合集
         for name_material in for_collection:
-            imported_by_crafter = name_material in crafted_material_names
             material = bpy.data.materials.get(name_material)
             if material is None:
                 continue
+            imported_by_crafter = (
+                name_material in crafted_material_names
+                or _has_crafter_material_group(material)
+            )
             process_single_material(material, context, classification_list, imported_by_crafter, folder_search,
                                     addon_prefs=addon_prefs)
-        # 添加选中物体的材质到合集
-        for obj in context.selected_objects:
-            if obj.type == "MESH":
-                add_to_mcmts_collection(object=obj,context=context)
-                add_to_crafter_mcmts_collection(object=obj,context=context)
-                if addon_prefs.Add_Crafter_time_On_Import:
-                    add_Crafter_time(obj=obj)
+        # 仅手动点击"加载"时将选中物体的材质登记进合集并按偏好挂时间驱动
+        if include_selected:
+            for obj in context.selected_objects:
+                if obj.type == "MESH" and not is_donot_name(obj.name):
+                    add_to_mcmts_collection(object=obj, context=context)
+                    add_to_crafter_mcmts_collection(object=obj, context=context)
+                    if addon_prefs.Add_Crafter_time_On_Import:
+                        add_Crafter_time(obj=obj)
                 
         if self.from_import:
             # Each new base/overlay parser already has its defaults; only the

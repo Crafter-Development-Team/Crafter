@@ -427,13 +427,19 @@ class VIEW3D_OT_CrafterImportItem(bpy.types.Operator):#导入物体
             # 工程里已有一套同库的材质节点组 → 直接复用，只给这个物品挂材质
             # （load_material_for_object 会在同目录查找 _n.png / _s.png / _a.png 作为 PBR 贴图）
             from .LoadMaterial import can_reuse_material_setup, load_material_for_object
+            from .Defs import add_to_mcmts_collection, add_to_crafter_mcmts_collection, add_Crafter_time
             reusable, _reason = can_reuse_material_setup(context)
             info_log("物品材质策略", "导入物品", reuse=reusable, reason=_reason, object=object_item.name)
             if reusable:
                 load_material_for_object(context, object_item)
             else:
-                # 没加载过 / 换了材质库 / 缺件 → 走操作符，那里重加载后再统一加载
+                # 没加载过 / 换了材质库 / 缺件 → 先登记进 Crafter_mcmts 再走操作符统一重加载材质
+                add_to_mcmts_collection(object=object_item, context=context)
                 _run_load_material(from_import=True)
+                add_to_crafter_mcmts_collection(object=object_item, context=context)
+                addon_prefs = context.preferences.addons[__addon_name__].preferences
+                if addon_prefs.Add_Crafter_time_On_Import:
+                    add_Crafter_time(obj=object_item)
 
         info_log("物品导入结果", "导入物品", object=object_item.name, vertices=len(object_item.data.vertices), polygons=len(object_item.data.polygons))
         return  {'FINISHED'}
